@@ -1,0 +1,76 @@
+table: trials
+description: One row per user's free trial. Trials begin on 2026-08-01 and last 14 days. Only about half of the users who signed up from that date have one, so do not treat all signups as trial users.
+
+fields:
+  - name: trial_id
+    type: integer
+    description: Unique identifier of the trial. Primary key.
+    role: key
+
+  - name: user_id
+    type: integer
+    description: The user who took the trial. Joins to users.user_id and subscriptions.user_id. Each user has at most one trial.
+    role: key
+
+  - name: started_at
+    type: timestamp
+    description: When the trial started, which is always the day the user signed up. Runs from 2026-08-01 to 2026-09-24. Use this field to group trials into cohorts.
+    role: dimension
+
+  - name: ends_at
+    type: timestamp
+    description: When the trial is due to end, always 14 days after started_at. It does not move when a trial is canceled early, so it can lie after the analysis date. Use this field to tell whether a trial has run its full length.
+    role: dimension
+
+  - name: outcome
+    type: text
+    description: Result of the trial. One of converted or canceled. Empty means the trial is still running with no decision yet, so never count it as canceled. Converted users start a monthly or annual subscription when the trial ends. Canceled users move to the free plan at ends_at.
+    role: dimension
+
+  - name: outcome_at
+    type: timestamp
+    description: When the outcome was recorded. For converted trials it always equals ends_at. For canceled trials it is before ends_at. Empty while the trial is still running.
+    role: dimension
+
+measures:
+  - name: trials_started
+    formula: COUNT(trial_id) FILTER (WHERE started_at >= period_start AND started_at < period_end)
+    description: Trials that started in the period.
+
+  - name: trial_conversion_rate
+    formula: COUNT(trial_id) FILTER (WHERE outcome = 'converted' AND started_at >= period_start AND started_at < period_end AND ends_at < DATE '2026-09-25')::numeric / NULLIF(COUNT(trial_id) FILTER (WHERE started_at >= period_start AND started_at < period_end AND ends_at < DATE '2026-09-25'), 0)
+    description: Share of trials started in the period that converted. Only counts trials whose ends_at has passed by 2026-09-24, the last day of data. Cancellations are recorded early and conversions only at the end, so including unfinished trials makes the rate too low.
+
+derived_dimensions:
+  - name: trial_state
+    description: Outcome of the trial with running trials labelled instead of left empty.
+    formula: COALESCE(outcome, 'running')
+
+  - name: days_to_cancel
+    description: Full days between the start of the trial and its cancellation. Empty for trials that were not canceled.
+    formula: CASE WHEN outcome = 'canceled' THEN EXTRACT(DAY FROM outcome_at - started_at) END
+
+golden_queries:
+  - name: weekly_trial_conversion_rate
+    description: Conversion rate by week of trial start, for trials that had run their full 14 days by 2026-09-24
+    sql: |
+      SELECT DATE_TRUNC('week', started_at)::date AS trial_week,
+             COUNT(*) AS finished_trials,
+             COUNT(*) FILTER (WHERE outcome = 'converted') AS converted_trials,
+             ROUND(COUNT(*) FILTER (WHERE outcome = 'converted')::numeric / COUNT(*), 4) AS conversion_rate
+      FROM trials
+      WHERE ends_at < DATE '2026-09-25'
+      GROUP BY 1
+      ORDER BY 1;
+
+  - name: converted_trials_by_plan
+    description: Which paid plan users chose when their trial converted
+    sql: |
+      SELECT s.plan,
+             COUNT(*) AS converted_trials,
+             ROUND(COUNT(*)::numeric / SUM(COUNT(*)) OVER (), 4) AS share
+      FROM trials t
+      JOIN subscriptions s ON s.user_id = t.user_id
+      WHERE t.outcome = 'converted'
+      GROUP BY s.plan
+      ORDER BY converted_trials DESC;

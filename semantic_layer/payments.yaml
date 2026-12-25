@@ -1,0 +1,78 @@
+table: payments
+description: One row per payment received on a paid subscription. Holds payments from 2025-01-01 to 2026-09-24 only, although subscriptions go back to 2022, so never use it for all-time revenue or lifetime value. Free subscriptions have no payments.
+
+fields:
+  - name: payment_id
+    type: integer
+    description: Unique identifier of the payment. Primary key. Ids have gaps, so count rows and never infer volume from the highest id.
+    role: key
+
+  - name: subscription_id
+    type: integer
+    description: The subscription that was paid for. Joins to subscriptions.subscription_id, which gives the plan and the user_id. One subscription has many payments, so count distinct subscription_id to count payers. 235 paid subscriptions started on 2025-09-17 have no payments at all, so do not assume every paid subscription appears here.
+    role: key
+
+  - name: payment_date
+    type: timestamp
+    description: When the payment was made. Monthly subscriptions pay every 30 days and annual ones every 365 days, starting on the subscription's start_date. Because the cycle is 30 days, a monthly subscription can pay twice in one calendar month. September 2026 is a partial month.
+    role: dimension
+
+  - name: amount_usd
+    type: numeric
+    description: Amount paid in US dollars. Annual payments are always 100. Monthly payments are 10 up to the end of February 2026 and 12 from 2026-03-01 on, for new and existing subscribers alike. Use subscriptions.plan to tell the plans apart. There are no refunds or negative amounts.
+    role: measure
+
+  - name: method
+    type: text
+    description: Payment method. One of card, paypal, apple_pay or google_pay. It can change from one payment to the next on the same subscription.
+    role: dimension
+
+measures:
+  - name: revenue_usd
+    formula: SUM(amount_usd) FILTER (WHERE payment_date >= period_start AND payment_date < period_end)
+    description: Cash collected in the period. Annual payments count in full on the day they are paid, so this is not monthly recurring revenue.
+
+  - name: paying_subscriptions
+    formula: COUNT(DISTINCT subscription_id) FILTER (WHERE payment_date >= period_start AND payment_date < period_end)
+    description: Subscriptions with at least one payment in the period. Annual subscriptions only appear in the month they pay, so do not use this as the number of active paid subscriptions. For that use subscriptions.
+
+  - name: average_payment_usd
+    formula: AVG(amount_usd) FILTER (WHERE payment_date >= period_start AND payment_date < period_end)
+    description: Average amount per payment in the period. It moves with the mix of monthly and annual plans as well as with price.
+
+derived_dimensions:
+  - name: monthly_price_period
+    description: Whether a payment was made before or after the monthly price went from 10 to 12 dollars on 2026-03-01. Only meaningful for the monthly plan.
+    formula: |
+      CASE
+        WHEN payment_date < DATE '2026-03-01' THEN 'before price increase'
+        ELSE 'after price increase'
+      END
+
+golden_queries:
+  - name: monthly_revenue_by_plan
+    description: Cash collected per month in 2026, split by plan. September 2026 only runs to the 24th
+    sql: |
+      SELECT DATE_TRUNC('month', p.payment_date)::date AS payment_month,
+             s.plan,
+             COUNT(*) AS payments,
+             SUM(p.amount_usd) AS revenue_usd
+      FROM payments p
+      JOIN subscriptions s ON s.subscription_id = p.subscription_id
+      WHERE p.payment_date >= DATE '2026-01-01'
+        AND p.payment_date < DATE '2026-10-01'
+      GROUP BY 1, 2
+      ORDER BY 1, 2;
+
+  - name: revenue_share_by_method
+    description: Cash collected and share of revenue by payment method in August 2026
+    sql: |
+      SELECT method,
+             COUNT(*) AS payments,
+             SUM(amount_usd) AS revenue_usd,
+             ROUND(SUM(amount_usd)::numeric / SUM(SUM(amount_usd)::numeric) OVER (), 4) AS revenue_share
+      FROM payments
+      WHERE payment_date >= DATE '2026-08-01'
+        AND payment_date < DATE '2026-09-01'
+      GROUP BY method
+      ORDER BY revenue_usd DESC;
