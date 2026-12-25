@@ -1,0 +1,65 @@
+table: marts.user_activity_metrics
+description: One row per calendar day with company-wide counts of active users, from 2024-01-01 to 2026-09-24 with no missing days. Already aggregated, with no user_id, so it cannot be split by country, device or plan. Relate it to other tables by date only.
+
+fields:
+  - name: date
+    type: date
+    description: The calendar day the counts refer to. Primary key.
+    role: dimension
+
+  - name: dau
+    type: integer
+    description: Daily active users, the distinct users active on that day. Never sum across days, because the same user is counted again each day. Average it instead.
+    role: measure
+
+  - name: wau
+    type: integer
+    description: Weekly active users, the distinct users active in the 7 days up to and including that day. Never sum across days. The count builds up from zero on 2024-01-01, so it is understated before 2024-01-07.
+    role: measure
+
+  - name: mau
+    type: integer
+    description: Monthly active users, the distinct users active in the 30 days up to and including that day. Never sum across days. To report one value per month, take the last day of the month. The count builds up from zero on 2024-01-01, so it is understated before 2024-01-30.
+    role: measure
+
+measures:
+  - name: average_dau
+    formula: AVG(dau) FILTER (WHERE date >= period_start AND date < period_end)
+    description: Average daily active users over the period.
+
+  - name: stickiness
+    formula: AVG(dau::numeric / mau) FILTER (WHERE date >= period_start AND date < period_end)
+    description: Average share of monthly active users who are active on a given day. Leave out January 2024, when mau was still building up and the ratio is too high.
+
+derived_dimensions:
+  - name: activity_month
+    description: Calendar month of the day, used to group daily rows.
+    formula: DATE_TRUNC('month', date)::date
+
+golden_queries:
+  - name: monthly_activity_and_stickiness
+    description: Average DAU and stickiness per month in 2026, with MAU read on the last available day of each month
+    sql: |
+      SELECT DATE_TRUNC('month', date)::date AS activity_month,
+             ROUND(AVG(dau)) AS average_dau,
+             (ARRAY_AGG(mau ORDER BY date DESC))[1] AS month_end_mau,
+             ROUND(AVG(dau::numeric / mau), 4) AS stickiness
+      FROM marts.user_activity_metrics
+      WHERE date >= DATE '2026-01-01'
+        AND date < DATE '2026-10-01'
+      GROUP BY 1
+      ORDER BY 1;
+
+  - name: mau_year_over_year
+    description: MAU at each month end in 2026 compared with the same month end a year earlier
+    sql: |
+      SELECT cur.date AS month_end,
+             cur.mau AS mau,
+             prev.mau AS mau_a_year_earlier,
+             ROUND(cur.mau::numeric / prev.mau - 1, 4) AS yoy_growth
+      FROM marts.user_activity_metrics cur
+      JOIN marts.user_activity_metrics prev
+        ON prev.date = (cur.date - INTERVAL '1 year')::date
+      WHERE cur.date >= DATE '2026-01-01'
+        AND cur.date = (DATE_TRUNC('month', cur.date) + INTERVAL '1 month - 1 day')::date
+      ORDER BY cur.date;

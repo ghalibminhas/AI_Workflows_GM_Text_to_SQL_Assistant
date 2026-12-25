@@ -1,0 +1,66 @@
+table: users
+description: One row per registered user, with signup date, country and device. Parent table for subscriptions and trials, which both join on user_id. A user has at most one subscription and at most one trial.
+
+fields:
+  - name: user_id
+    type: integer
+    description: Unique identifier of the user. Primary key. Joins to subscriptions.user_id and trials.user_id.
+    role: key
+
+  - name: signup_date
+    type: timestamp
+    description: When the user registered. Runs from 2022-01-01 to 2026-09-24, so September 2026 is a partial month. Signups before 2025-09-17 are stored at midnight, so do not analyse hour of day before then. 2,376 users share the exact timestamp 2025-09-17 20:36:02, which makes September 2025 a spike of 3,056 signups against roughly 650 in a normal month of 2025. Call this out in any signup trend.
+    role: dimension
+
+  - name: country
+    type: text
+    description: Market of the user. One of US, EU, India or Rest. EU is a region, not a single country, and Rest means every other country.
+    role: dimension
+
+  - name: device_type
+    type: text
+    description: Device recorded for the user. One of iOS, Android or Web, with this exact capitalisation. One value per user, so it cannot show use across several devices.
+    role: dimension
+
+measures:
+  - name: signups
+    formula: COUNT(user_id) FILTER (WHERE signup_date >= period_start AND signup_date < period_end)
+    description: Users who registered in the period.
+
+  - name: total_users
+    formula: COUNT(user_id) FILTER (WHERE signup_date < period_end)
+    description: All users registered before the end of the period. Counts registrations, not active users. For activity use marts.user_activity_metrics.
+
+derived_dimensions:
+  - name: signup_month
+    description: Calendar month of signup, used to group users into signup cohorts.
+    formula: DATE_TRUNC('month', signup_date)::date
+
+golden_queries:
+  - name: monthly_signups_by_country
+    description: Number of new users per month in 2026, split by country
+    sql: |
+      SELECT DATE_TRUNC('month', signup_date)::date AS signup_month,
+             country,
+             COUNT(*) AS signups
+      FROM users
+      WHERE signup_date >= DATE '2026-01-01'
+        AND signup_date < DATE '2026-10-01'
+      GROUP BY 1, 2
+      ORDER BY 1, 2;
+
+  - name: paid_share_by_device
+    description: Share of users on each device type who had an active paid subscription at the end of 2026-09-24, the last day of data
+    sql: |
+      SELECT u.device_type,
+             COUNT(*) AS users,
+             COUNT(s.subscription_id) AS paid_users,
+             ROUND(COUNT(s.subscription_id)::numeric / COUNT(*), 4) AS paid_share
+      FROM users u
+      LEFT JOIN subscriptions s
+        ON s.user_id = u.user_id
+       AND s.plan IN ('monthly', 'annual')
+       AND s.start_date < DATE '2026-09-25'
+       AND (s.end_date IS NULL OR s.end_date >= DATE '2026-09-25')
+      GROUP BY u.device_type
+      ORDER BY paid_share DESC;
